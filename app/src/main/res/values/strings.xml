@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Vesper IDE</string>
+    <string name="splash_tagline">Code, compile, preview &amp; ship from your phone</string>
+    <string name="action_run">Run</string>
+    <string name="action_import">Import</string>
+    <string name="action_packages">Packages</string>
+    <string name="action_datasets">Datasets</string>
+    <string name="action_terminal">Terminal</string>
+    <string name="action_preview">Output</string>
+</resources>

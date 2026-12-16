@@ -1,0 +1,6 @@
+{
+  "name": "Vesper IDE",
+  "description": "Mobile-first Codex-inspired dark IDE for Python, C, C++, Rust, HTML/CSS/JS, and ReactJS with smart package discovery, dataset pipeline, live frontend preview, and multiview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
