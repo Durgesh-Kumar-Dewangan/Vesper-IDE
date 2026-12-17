@@ -37,7 +37,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -47,6 +51,7 @@ import com.example.R
 import com.example.ui.theme.VesperBlack
 import com.example.ui.theme.VesperBlueBright
 import com.example.ui.theme.VesperBorder
+import com.example.ui.theme.VesperIndigoGlow
 import com.example.ui.theme.VesperSurfaceElevated
 import com.example.ui.theme.VesperTextSecondary
 
@@ -79,10 +84,20 @@ fun SplashOverlay(
         visible = visible,
         exit = fadeOut(animationSpec = tween(380)) + scaleOut(targetScale = 1.04f, animationSpec = tween(380))
     ) {
+        val auraColor = VesperIndigoGlow
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(VesperBlack)
+                .drawBehind {
+                    drawRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(auraColor.copy(alpha = 0.22f), Color.Transparent),
+                            center = Offset(size.width * 0.5f, size.height * 0.44f),
+                            radius = size.minDimension * 0.75f
+                        )
+                    )
+                }
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .clickable(

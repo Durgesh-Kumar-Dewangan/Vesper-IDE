@@ -9,13 +9,18 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.example.model.AccentPreset
 import com.example.model.DatasetType
 import com.example.model.IdeDataset
 import com.example.model.IdeFile
 import com.example.model.IdePackage
 import com.example.model.IdeProject
+import com.example.model.IdeSettings
+import com.example.model.MultiviewConfig
 import com.example.model.RunCheckpoint
 import com.example.model.SupportedLanguage
+import com.example.model.ThemeMode
+import com.example.model.ViewportMode
 import com.example.model.WorktreeMode
 import org.json.JSONArray
 import org.json.JSONObject
@@ -29,13 +34,17 @@ class WorkspaceRepository(private val context: Context) {
     private val datasetsRoot = File(context.filesDir, "vesper_datasets").apply { mkdirs() }
     private val stateFile = File(context.filesDir, "vesper_workspace_state.json")
 
+    fun getProjectsRootPath(): String = projectsRoot.absolutePath
+
     data class PersistedWorkspace(
         val projects: List<IdeProject>,
         val activeProjectId: String,
         val installedPackageIds: Set<String>,
         val customPackages: List<IdePackage>,
         val datasets: List<IdeDataset>,
-        val checkpoints: List<RunCheckpoint>
+        val checkpoints: List<RunCheckpoint>,
+        val settings: IdeSettings = IdeSettings(),
+        val multiviewConfig: MultiviewConfig = MultiviewConfig()
     )
 
     fun loadOrSeedWorkspace(): PersistedWorkspace {
@@ -146,6 +155,34 @@ class WorkspaceRepository(private val context: Context) {
                 )
             }
 
+            val settingsObj = root.optJSONObject("settings")
+            val loadedSettings = if (settingsObj != null) {
+                IdeSettings(
+                    editorFontSizeSp = settingsObj.optInt("editorFontSizeSp", 12).coerceIn(10, 20),
+                    tabWidthSpaces = settingsObj.optInt("tabWidthSpaces", 4).coerceIn(2, 8),
+                    showLineNumbers = settingsObj.optBoolean("showLineNumbers", true),
+                    wordWrapEnabled = settingsObj.optBoolean("wordWrapEnabled", false),
+                    showQuickKeysBar = settingsObj.optBoolean("showQuickKeysBar", true),
+                    autoOpenPreviewOnRun = settingsObj.optBoolean("autoOpenPreviewOnRun", true),
+                    autoFormatOnRun = settingsObj.optBoolean("autoFormatOnRun", false),
+                    showWebConsoleOverlay = settingsObj.optBoolean("showWebConsoleOverlay", true),
+                    compactUiDensity = settingsObj.optBoolean("compactUiDensity", true),
+                    themeMode = ThemeMode.entries.firstOrNull { it.name == settingsObj.optString("themeMode") } ?: ThemeMode.DARK,
+                    accentPreset = AccentPreset.entries.firstOrNull { it.name == settingsObj.optString("accentPreset") } ?: AccentPreset.INDIGO,
+                    viewportMode = ViewportMode.entries.firstOrNull { it.name == settingsObj.optString("viewportMode") } ?: ViewportMode.AUTO,
+                    floatingTabEnabled = settingsObj.optBoolean("floatingTabEnabled", false)
+                )
+            } else IdeSettings()
+
+            val mvObj = root.optJSONObject("multiviewConfig")
+            val loadedMultiview = if (mvObj != null) {
+                MultiviewConfig(
+                    editorWeight = mvObj.optDouble("editorWeight", 0.45).toFloat().coerceIn(0.2f, 0.78f),
+                    previewWeight = mvObj.optDouble("previewWeight", 0.35).toFloat().coerceIn(0.15f, 0.75f),
+                    terminalWeight = mvObj.optDouble("terminalWeight", 0.20).toFloat().coerceIn(0.12f, 0.65f)
+                )
+            } else MultiviewConfig()
+
             if (projects.isEmpty()) {
                 seedDatasets()
                 val fallback = seedProjects()
@@ -155,7 +192,9 @@ class WorkspaceRepository(private val context: Context) {
                     installedPackageIds = installedSet,
                     customPackages = customPkgs,
                     datasets = scanDatasets(attachedDatasets),
-                    checkpoints = checkpoints
+                    checkpoints = checkpoints,
+                    settings = loadedSettings,
+                    multiviewConfig = loadedMultiview
                 )
             } else {
                 PersistedWorkspace(
@@ -164,7 +203,9 @@ class WorkspaceRepository(private val context: Context) {
                     installedPackageIds = installedSet,
                     customPackages = customPkgs,
                     datasets = scanDatasets(attachedDatasets),
-                    checkpoints = checkpoints
+                    checkpoints = checkpoints,
+                    settings = loadedSettings,
+                    multiviewConfig = loadedMultiview
                 )
             }
         }.getOrElse {
@@ -239,6 +280,28 @@ class WorkspaceRepository(private val context: Context) {
             )
         }
         root.put("checkpoints", cpArr)
+
+        root.put("settings", JSONObject().apply {
+            put("editorFontSizeSp", state.settings.editorFontSizeSp)
+            put("tabWidthSpaces", state.settings.tabWidthSpaces)
+            put("showLineNumbers", state.settings.showLineNumbers)
+            put("wordWrapEnabled", state.settings.wordWrapEnabled)
+            put("showQuickKeysBar", state.settings.showQuickKeysBar)
+            put("autoOpenPreviewOnRun", state.settings.autoOpenPreviewOnRun)
+            put("autoFormatOnRun", state.settings.autoFormatOnRun)
+            put("showWebConsoleOverlay", state.settings.showWebConsoleOverlay)
+            put("compactUiDensity", state.settings.compactUiDensity)
+            put("themeMode", state.settings.themeMode.name)
+            put("accentPreset", state.settings.accentPreset.name)
+            put("viewportMode", state.settings.viewportMode.name)
+            put("floatingTabEnabled", state.settings.floatingTabEnabled)
+        })
+
+        root.put("multiviewConfig", JSONObject().apply {
+            put("editorWeight", state.multiviewConfig.editorWeight.toDouble())
+            put("previewWeight", state.multiviewConfig.previewWeight.toDouble())
+            put("terminalWeight", state.multiviewConfig.terminalWeight.toDouble())
+        })
 
         stateFile.writeText(root.toString(2))
     }

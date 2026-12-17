@@ -47,10 +47,10 @@ class VesperRuntimeEngine(private val context: Context) {
             SupportedLanguage.REACT_JSX,
             SupportedLanguage.REACT_TSX -> runWebOrReact(project, activeFile, attachedDatasets)
 
-            SupportedLanguage.PYTHON -> runPython(activeFile, attachedDatasets, installedPackageNames)
-            SupportedLanguage.C -> runCOrCpp(activeFile, isCpp = false, attachedDatasets)
-            SupportedLanguage.CPP -> runCOrCpp(activeFile, isCpp = true, attachedDatasets)
-            SupportedLanguage.RUST -> runRust(activeFile, attachedDatasets)
+            SupportedLanguage.PYTHON -> runPython(project, activeFile, attachedDatasets, installedPackageNames)
+            SupportedLanguage.C -> runCOrCpp(project, activeFile, isCpp = false, attachedDatasets)
+            SupportedLanguage.CPP -> runCOrCpp(project, activeFile, isCpp = true, attachedDatasets)
+            SupportedLanguage.RUST -> runRust(project, activeFile, attachedDatasets)
             SupportedLanguage.CUSTOM -> runCustomData(activeFile)
         }
     }
@@ -64,10 +64,25 @@ class VesperRuntimeEngine(private val context: Context) {
             .filter { it.language == SupportedLanguage.CSS }
             .joinToString("\n") { it.content }
 
-        val jsFiles = project.files.filter { it.language == SupportedLanguage.JAVASCRIPT }
-        val jsxFiles = project.files.filter {
-            it.language == SupportedLanguage.REACT_JSX || it.language == SupportedLanguage.REACT_TSX
+        val jsFiles = project.files
+            .filter { it.language == SupportedLanguage.JAVASCRIPT }
+            .sortedBy { if (it.id == activeFile.id) 1 else 0 }
+        val combinedJs = jsFiles.joinToString("\n\n") { file ->
+            file.content
+                .replace(Regex("""^\s*import\s+.*?;\s*$""", RegexOption.MULTILINE), "")
+                .replace(Regex("""^\s*export\s+default\s+""", RegexOption.MULTILINE), "")
+                .replace(Regex("""^\s*export\s+""", RegexOption.MULTILINE), "")
         }
+
+        val jsxFiles = project.files
+            .filter { it.language == SupportedLanguage.REACT_JSX || it.language == SupportedLanguage.REACT_TSX }
+            .sortedBy {
+                when {
+                    it.name.startsWith("App.", ignoreCase = true) -> 2
+                    it.id == activeFile.id -> 1
+                    else -> 0
+                }
+            }
         val htmlFile = project.files.firstOrNull { it.language == SupportedLanguage.HTML }
 
         val datasetsJson = attachedDatasets.joinToString(prefix = "[", postfix = "]") { ds ->
@@ -78,30 +93,27 @@ class VesperRuntimeEngine(private val context: Context) {
 
         val isReactMode = activeFile.language == SupportedLanguage.REACT_JSX ||
             activeFile.language == SupportedLanguage.REACT_TSX ||
-            (activeFile.language == SupportedLanguage.CSS && jsxFiles.isNotEmpty())
+            (jsxFiles.isNotEmpty() && (activeFile.language == SupportedLanguage.CSS || activeFile.language == SupportedLanguage.HTML))
 
-        val htmlDoc = if (activeFile.language == SupportedLanguage.HTML && jsxFiles.isEmpty()) {
-            injectCssAndJsIntoHtml(activeFile.content, cssContent, jsFiles.joinToString("\n") { it.content }, datasetsJson)
-        } else if (isReactMode || jsxFiles.isNotEmpty()) {
-            val jsxCode = if (activeFile.language == SupportedLanguage.REACT_JSX || activeFile.language == SupportedLanguage.REACT_TSX) {
-                activeFile.content
-            } else {
-                jsxFiles.first().content
-            }
+        val htmlDoc = if (isReactMode) {
+            val combinedJsx = (listOfNotNull(combinedJs.takeIf { it.isNotBlank() }) + jsxFiles.map { it.content })
+                .joinToString("\n\n")
             buildOfflineReactHtml(
-                jsxSource = jsxCode,
+                jsxSource = combinedJsx,
                 cssSource = cssContent,
                 baseHtml = htmlFile?.content,
                 datasetsJson = datasetsJson
             )
+        } else if (htmlFile != null) {
+            // Combined HTML + CSS + all JS files in the project (functions in any .js file work across HTML & other .js files)
+            injectCssAndJsIntoHtml(htmlFile.content, cssContent, combinedJs, datasetsJson)
         } else {
-            val jsBody = activeFile.content
-            buildVanillaJsHtml(jsBody, cssContent, datasetsJson)
+            buildVanillaJsHtml(combinedJs.ifBlank { activeFile.content }, cssContent, datasetsJson)
         }
 
-        val runtimeLabel = if (isReactMode) "React 18 + JSX" else "${activeFile.language.displayName} WebView"
+        val runtimeLabel = if (isReactMode) "React 18 + JSX" else "${activeFile.language.displayName} Combined"
         return ExecutionResult(
-            stdout = "Compiled $runtimeLabel (${project.name}/${activeFile.name}) • Live Preview attached (${attachedDatasets.size} dataset(s))",
+            stdout = "Bundled ${project.files.size} project file(s) -> $runtimeLabel (${project.name}/${activeFile.name}) • ${attachedDatasets.size} dataset(s)",
             isError = false,
             preview = PreviewPayload.WebPreview(
                 htmlDocument = htmlDoc,
@@ -137,10 +149,15 @@ class VesperRuntimeEngine(private val context: Context) {
             </script>
         """.trimIndent()
 
-        val withHead = if (html.contains("</head>", ignoreCase = true)) {
-            html.replace("</head>", "$bridgeHeader\n</head>", ignoreCase = true)
+        // Strip local <link ...href="file.css"> and <script src="file.js"></script> so combined injection loads cleanly without 404s
+        val cleanedHtml = html
+            .replace(Regex("""<link\b[^>]*rel=["']stylesheet["'][^>]*href=["'](?!https?://)[^"']+["'][^>]*/?>""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""<script\b[^>]*src=["'](?!https?://)[^"']+["'][^>]*>\s*</script>""", RegexOption.IGNORE_CASE), "")
+
+        val withHead = if (cleanedHtml.contains("</head>", ignoreCase = true)) {
+            cleanedHtml.replace("</head>", "$bridgeHeader\n</head>", ignoreCase = true)
         } else {
-            "<!DOCTYPE html><html><head>$bridgeHeader</head><body>$html</body></html>"
+            "<!DOCTYPE html><html><head>$bridgeHeader</head><body>$cleanedHtml</body></html>"
         }
 
         return if (js.isNotBlank()) {
@@ -473,7 +490,14 @@ class VesperRuntimeEngine(private val context: Context) {
         """.trimIndent()
     }
 
+    private data class ScriptFunction(
+        val name: String,
+        val params: List<String>,
+        val bodyLines: List<String>
+    )
+
     private fun runPython(
+        project: IdeProject,
         file: IdeFile,
         attachedDatasets: List<IdeDataset>,
         installedPackageNames: Set<String>
@@ -483,7 +507,7 @@ class VesperRuntimeEngine(private val context: Context) {
 
         // 1. Check pytest mode
         if (file.name.startsWith("test_") || code.contains("def test_")) {
-            return executePytestSuite(file, code, startMs)
+            return executePytestSuite(project, file, code, startMs)
         }
 
         // 2. Check OpenCV mode
@@ -500,16 +524,62 @@ class VesperRuntimeEngine(private val context: Context) {
             return executeCnnWorkflow(file, code, attachedDatasets, startMs)
         }
 
-        // 4. General Python expression & print evaluator
+        // 4. Collect function definitions across all .py files in the project for cross-file calls
+        val pyFunctions = mutableMapOf<String, ScriptFunction>()
+        val moduleFunctions = mutableMapOf<String, Map<String, ScriptFunction>>()
+        project.files.filter { it.language == SupportedLanguage.PYTHON }.forEach { pyFile ->
+            val modName = pyFile.name.substringBeforeLast('.')
+            val parsed = parsePythonFunctions(pyFile.content)
+            moduleFunctions[modName] = parsed
+            if (pyFile.id == file.id) {
+                pyFunctions.putAll(parsed)
+            }
+        }
+        // Resolve `from mod import fn` or `import mod`
+        code.lines().forEach { raw ->
+            val t = raw.trim()
+            val fromMatch = Regex("""^from\s+([A-Za-z_][A-Za-z0-9_]*)\s+import\s+(.+)$""").matchEntire(t)
+            if (fromMatch != null) {
+                val mod = fromMatch.groupValues[1]
+                val modMap = moduleFunctions[mod].orEmpty()
+                val names = fromMatch.groupValues[2].split(",").map { it.trim() }
+                if ("*" in names) {
+                    pyFunctions.putAll(modMap)
+                } else {
+                    names.forEach { n -> modMap[n]?.let { pyFunctions[n] = it } }
+                }
+            }
+        }
+
+        // 5. Evaluate top-level Python statements + function calls (single-file and cross-file)
         val env = mutableMapOf<String, Any>()
         val stdout = mutableListOf<String>()
         val lines = code.lines()
 
-        for (rawLine in lines) {
+        var idx = 0
+        while (idx < lines.size) {
+            val rawLine = lines[idx]
             val line = rawLine.trim()
-            if (line.isEmpty() || line.startsWith("#") || line.startsWith("import ") || line.startsWith("from ")) continue
+            if (line.isEmpty() || line.startsWith("#") || line.startsWith("import ") || line.startsWith("from ")) {
+                idx++
+                continue
+            }
+            // Skip def blocks during top-level pass
+            if (line.startsWith("def ") && line.endsWith(":")) {
+                val baseIndent = rawLine.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+                idx++
+                while (idx < lines.size) {
+                    val nextRaw = lines[idx]
+                    val nextTrim = nextRaw.trim()
+                    if (nextTrim.isNotEmpty() && !nextTrim.startsWith("#")) {
+                        val indent = nextRaw.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+                        if (indent <= baseIndent) break
+                    }
+                    idx++
+                }
+                continue
+            }
 
-            // Simple dataset read
             if (line.contains("read_csv(") || line.contains("load_dataset(")) {
                 val csvDs = attachedDatasets.firstOrNull { it.type == DatasetType.CSV }
                 if (csvDs != null) {
@@ -517,24 +587,32 @@ class VesperRuntimeEngine(private val context: Context) {
                 }
             }
 
-            // Variable assignment
             val assignMatch = Regex("""^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$""").matchEntire(line)
             if (assignMatch != null && !line.startsWith("print")) {
                 val varName = assignMatch.groupValues[1]
                 val expr = assignMatch.groupValues[2]
-                env[varName] = evalSimpleExpr(expr, env)
+                env[varName] = evalPythonExpr(expr, env, pyFunctions, moduleFunctions, stdout)
+                idx++
                 continue
             }
 
-            // print(...)
             val printMatch = Regex("""^print\s*\((.*)\)$""").matchEntire(line)
             if (printMatch != null) {
                 val argsRaw = splitTopLevelArgs(printMatch.groupValues[1])
                 val rendered = argsRaw.joinToString(" ") { arg ->
-                    evalSimpleExpr(arg.trim(), env).toString()
+                    evalPythonExpr(arg.trim(), env, pyFunctions, moduleFunctions, stdout).toString()
                 }
                 stdout += rendered
+                idx++
+                continue
             }
+
+            // Standalone function call e.g. main() or helper.greet("Vesper")
+            val callMatch = Regex("""^([A-Za-z_][A-Za-z0-9_.]*)\s*\((.*)\)$""").matchEntire(line)
+            if (callMatch != null) {
+                evalPythonExpr(line, env, pyFunctions, moduleFunctions, stdout)
+            }
+            idx++
         }
 
         if (stdout.isEmpty()) {
@@ -553,19 +631,124 @@ class VesperRuntimeEngine(private val context: Context) {
                 stdoutLines = stdout,
                 metrics = mapOf(
                     "Variables" to "${env.size}",
-                    "Datasets" to "${attachedDatasets.size} attached",
-                    "Exit" to "0 (OK)"
+                    "Functions" to "${pyFunctions.size}",
+                    "Datasets" to "${attachedDatasets.size} attached"
                 )
             ),
             summary = "Python executed ${stdout.size} output line(s)"
         )
     }
 
-    private fun executePytestSuite(file: IdeFile, code: String, startMs: Long): ExecutionResult {
+    private fun parsePythonFunctions(content: String): Map<String, ScriptFunction> {
+        val result = mutableMapOf<String, ScriptFunction>()
+        val lines = content.lines()
+        var i = 0
+        while (i < lines.size) {
+            val raw = lines[i]
+            val t = raw.trim()
+            val m = Regex("""^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*:""").matchEntire(t)
+            if (m != null) {
+                val baseIndent = raw.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+                val name = m.groupValues[1]
+                val params = m.groupValues[2].split(",").map { it.trim().substringBefore('=').trim() }.filter { it.isNotEmpty() }
+                val body = mutableListOf<String>()
+                i++
+                while (i < lines.size) {
+                    val bRaw = lines[i]
+                    val bTrim = bRaw.trim()
+                    if (bTrim.isNotEmpty() && !bTrim.startsWith("#")) {
+                        val indent = bRaw.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+                        if (indent <= baseIndent) break
+                    }
+                    if (bTrim.isNotEmpty() && !bTrim.startsWith("#")) body += bTrim
+                    i++
+                }
+                result[name] = ScriptFunction(name, params, body)
+                continue
+            }
+            i++
+        }
+        return result
+    }
+
+    private fun evalPythonExpr(
+        expr: String,
+        env: Map<String, Any>,
+        localFuncs: Map<String, ScriptFunction>,
+        moduleFuncs: Map<String, Map<String, ScriptFunction>>,
+        stdout: MutableList<String>,
+        depth: Int = 0
+    ): Any {
+        val trimmed = expr.trim()
+        val callMatch = Regex("""^([A-Za-z_][A-Za-z0-9_.]*)\s*\((.*)\)$""").matchEntire(trimmed)
+        if (callMatch != null && depth < 12) {
+            val fullTarget = callMatch.groupValues[1]
+            val argExprs = splitTopLevelArgs(callMatch.groupValues[2]).filter { it.isNotBlank() }
+            val fn = if (fullTarget.contains('.')) {
+                val mod = fullTarget.substringBefore('.')
+                val fnName = fullTarget.substringAfter('.')
+                moduleFuncs[mod]?.get(fnName)
+            } else {
+                localFuncs[fullTarget]
+            }
+            if (fn != null) {
+                val fnEnv = mutableMapOf<String, Any>()
+                fn.params.forEachIndexed { idx, pName ->
+                    if (idx < argExprs.size) {
+                        fnEnv[pName] = evalPythonExpr(argExprs[idx], env, localFuncs, moduleFuncs, stdout, depth + 1)
+                    }
+                }
+                for (bLine in fn.bodyLines) {
+                    val assign = Regex("""^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$""").matchEntire(bLine)
+                    if (assign != null && !bLine.startsWith("print") && !bLine.startsWith("return")) {
+                        fnEnv[assign.groupValues[1]] = evalPythonExpr(assign.groupValues[2], fnEnv, localFuncs, moduleFuncs, stdout, depth + 1)
+                        continue
+                    }
+                    val pMatch = Regex("""^print\s*\((.*)\)$""").matchEntire(bLine)
+                    if (pMatch != null) {
+                        val rendered = splitTopLevelArgs(pMatch.groupValues[1])
+                            .joinToString(" ") { evalPythonExpr(it, fnEnv, localFuncs, moduleFuncs, stdout, depth + 1).toString() }
+                        stdout += rendered
+                        continue
+                    }
+                    if (bLine.startsWith("return ")) {
+                        return evalPythonExpr(bLine.removePrefix("return "), fnEnv, localFuncs, moduleFuncs, stdout, depth + 1)
+                    }
+                }
+                return ""
+            }
+        }
+        return evalSimpleExpr(trimmed, env)
+    }
+
+    private fun executePytestSuite(
+        project: IdeProject,
+        file: IdeFile,
+        code: String,
+        startMs: Long
+    ): ExecutionResult {
+        val localFuncs = mutableMapOf<String, ScriptFunction>()
+        val moduleFuncs = mutableMapOf<String, Map<String, ScriptFunction>>()
+        project.files.filter { it.language == SupportedLanguage.PYTHON }.forEach { pyFile ->
+            val modName = pyFile.name.substringBeforeLast('.')
+            val parsed = parsePythonFunctions(pyFile.content)
+            moduleFuncs[modName] = parsed
+            if (pyFile.id == file.id) localFuncs.putAll(parsed)
+        }
+        code.lines().forEach { raw ->
+            val fromMatch = Regex("""^from\s+([A-Za-z_][A-Za-z0-9_]*)\s+import\s+(.+)$""").matchEntire(raw.trim())
+            if (fromMatch != null) {
+                val modMap = moduleFuncs[fromMatch.groupValues[1]].orEmpty()
+                val names = fromMatch.groupValues[2].split(",").map { it.trim() }
+                if ("*" in names) localFuncs.putAll(modMap)
+                else names.forEach { n -> modMap[n]?.let { localFuncs[n] = it } }
+            }
+        }
+
         val testCases = mutableListOf<TestCaseResult>()
         val lines = code.lines()
         var currentTest: String? = null
-        val localVars = mutableMapOf<String, Double>()
+        val localVars = mutableMapOf<String, Any>()
         val stdout = mutableListOf("============================= test session starts =============================")
 
         for (raw in lines) {
@@ -579,13 +762,18 @@ class VesperRuntimeEngine(private val context: Context) {
             if (currentTest != null) {
                 val assign = Regex("""^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$""").matchEntire(trimmed)
                 if (assign != null) {
-                    val v = evalNumeric(assign.groupValues[2], localVars)
-                    if (v != null) localVars[assign.groupValues[1]] = v
+                    localVars[assign.groupValues[1]] = evalPythonExpr(
+                        assign.groupValues[2],
+                        localVars,
+                        localFuncs,
+                        moduleFuncs,
+                        stdout
+                    )
                     continue
                 }
                 if (trimmed.startsWith("assert ")) {
                     val expr = trimmed.removePrefix("assert ").trim()
-                    val passed = evaluateAssertion(expr, localVars)
+                    val passed = evaluateAssertion(expr, localVars, localFuncs, moduleFuncs, stdout)
                     testCases += TestCaseResult(
                         name = currentTest,
                         passed = passed,
@@ -781,16 +969,23 @@ class VesperRuntimeEngine(private val context: Context) {
         )
     }
 
-    private fun runCOrCpp(file: IdeFile, isCpp: Boolean, attachedDatasets: List<IdeDataset>): ExecutionResult {
-        val code = file.content
+    private fun runCOrCpp(project: IdeProject, file: IdeFile, isCpp: Boolean, attachedDatasets: List<IdeDataset>): ExecutionResult {
+        // Combine project C/C++ headers and sources so helper functions across files are callable
+        val linkedSources = project.files.filter {
+            it.language == SupportedLanguage.C || it.language == SupportedLanguage.CPP
+        }
+        val funcs = mutableMapOf<String, ScriptFunction>()
+        linkedSources.forEach { f -> funcs.putAll(parseBraceFunctions(f.content, isRust = false)) }
+
+        val mainLines = funcs["main"]?.bodyLines ?: file.content.lines()
         val vars = mutableMapOf<String, Double>()
         val stdout = mutableListOf<String>()
 
-        for (raw in code.lines()) {
+        for (raw in mainLines) {
             val line = raw.trim()
             val decl = Regex("""^(?:int|float|double|long)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);""").find(line)
             if (decl != null) {
-                val v = evalNumeric(decl.groupValues[2], vars)
+                val v = evalBraceExprNumeric(decl.groupValues[2], vars, funcs)
                 if (v != null) vars[decl.groupValues[1]] = v
                 continue
             }
@@ -803,7 +998,7 @@ class VesperRuntimeEngine(private val context: Context) {
                     .joinToString("") { token ->
                         when {
                             token.startsWith("\"") && token.endsWith("\"") -> token.drop(1).dropLast(1)
-                            else -> evalNumeric(token, vars)?.let { formatNum(it) } ?: token
+                            else -> evalBraceExprNumeric(token, vars, funcs)?.let { formatNum(it) } ?: token
                         }
                     }
                 if (rendered.isNotEmpty()) stdout += rendered
@@ -813,7 +1008,7 @@ class VesperRuntimeEngine(private val context: Context) {
                 if (args.isNotEmpty()) {
                     var fmt = args[0].trim().removeSurrounding("\"").replace("\\n", "")
                     for (idx in 1 until args.size) {
-                        val valStr = evalNumeric(args[idx].trim(), vars)?.let { formatNum(it) } ?: args[idx].trim()
+                        val valStr = evalBraceExprNumeric(args[idx].trim(), vars, funcs)?.let { formatNum(it) } ?: args[idx].trim()
                         fmt = fmt.replaceFirst(Regex("%[dfis]"), valStr)
                     }
                     stdout += fmt
@@ -836,7 +1031,7 @@ class VesperRuntimeEngine(private val context: Context) {
                 stdoutLines = stdout,
                 metrics = mapOf(
                     "Standard" to if (isCpp) "C++17" else "C99",
-                    "Datasets" to "${attachedDatasets.size}",
+                    "Linked Files" to "${linkedSources.size}",
                     "Exit" to "0 (OK)"
                 )
             ),
@@ -844,18 +1039,30 @@ class VesperRuntimeEngine(private val context: Context) {
         )
     }
 
-    private fun runRust(file: IdeFile, attachedDatasets: List<IdeDataset>): ExecutionResult {
-        val code = file.content
+    private fun runRust(project: IdeProject, file: IdeFile, attachedDatasets: List<IdeDataset>): ExecutionResult {
+        val rustFiles = project.files.filter { it.language == SupportedLanguage.RUST }
+        val funcs = mutableMapOf<String, ScriptFunction>()
+        rustFiles.forEach { rf -> funcs.putAll(parseBraceFunctions(rf.content, isRust = true)) }
+
         val vars = mutableMapOf<String, String>()
+        val numVars = mutableMapOf<String, Double>()
         val stdout = mutableListOf<String>()
 
-        val lines = code.lines()
+        val lines = funcs["main"]?.bodyLines ?: file.content.lines()
         var i = 0
         while (i < lines.size) {
             val line = lines[i].trim()
-            val letMatch = Regex("""^let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);""").find(line)
+            val letMatch = Regex("""^let\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)(?::\s*[^=]+)?\s*=\s*([^;]+);""").find(line)
             if (letMatch != null) {
-                vars[letMatch.groupValues[1]] = letMatch.groupValues[2].trim().removeSurrounding("\"")
+                val varName = letMatch.groupValues[1]
+                val rhs = letMatch.groupValues[2].trim()
+                val num = evalBraceExprNumeric(rhs, numVars, funcs)
+                if (num != null) {
+                    numVars[varName] = num
+                    vars[varName] = formatNum(num)
+                } else {
+                    vars[varName] = rhs.removeSurrounding("\"")
+                }
                 i++
                 continue
             }
@@ -873,13 +1080,14 @@ class VesperRuntimeEngine(private val context: Context) {
                 }
                 for (k in start until min(end, start + 10)) {
                     vars[iterVar] = k.toString()
-                    body.forEach { bLine -> parseRustPrintln(bLine, vars)?.let { stdout += it } }
+                    numVars[iterVar] = k.toDouble()
+                    body.forEach { bLine -> parseRustPrintln(bLine, vars, numVars, funcs)?.let { stdout += it } }
                 }
                 i++
                 continue
             }
 
-            parseRustPrintln(line, vars)?.let { stdout += it }
+            parseRustPrintln(line, vars, numVars, funcs)?.let { stdout += it }
             i++
         }
 
@@ -896,7 +1104,7 @@ class VesperRuntimeEngine(private val context: Context) {
                 stdoutLines = stdout,
                 metrics = mapOf(
                     "Toolchain" to "rustc 1.82",
-                    "Datasets" to "${attachedDatasets.size}",
+                    "Linked Files" to "${rustFiles.size}",
                     "Exit" to "0 (OK)"
                 )
             ),
@@ -904,17 +1112,95 @@ class VesperRuntimeEngine(private val context: Context) {
         )
     }
 
-    private fun parseRustPrintln(line: String, vars: Map<String, String>): String? {
+    private fun parseRustPrintln(
+        line: String,
+        vars: Map<String, String>,
+        numVars: Map<String, Double>,
+        funcs: Map<String, ScriptFunction>
+    ): String? {
         val m = Regex("""println!\s*\((.*)\)\s*;?""").find(line) ?: return null
         val args = splitTopLevelArgs(m.groupValues[1])
         if (args.isEmpty()) return null
         var fmt = args[0].trim().removeSurrounding("\"")
         for (idx in 1 until args.size) {
             val key = args[idx].trim()
-            val resolved = vars[key] ?: key
+            val resolved = vars[key] ?: evalBraceExprNumeric(key, numVars, funcs)?.let { formatNum(it) } ?: key
             fmt = fmt.replaceFirst("{}", resolved)
         }
         return fmt
+    }
+
+    private fun parseBraceFunctions(content: String, isRust: Boolean): Map<String, ScriptFunction> {
+        val out = mutableMapOf<String, ScriptFunction>()
+        val lines = content.lines()
+        val headerRegex = if (isRust) {
+            Regex("""^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\).*\{""")
+        } else {
+            Regex("""^(?:int|float|double|long|void)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*\{""")
+        }
+        var i = 0
+        while (i < lines.size) {
+            val m = headerRegex.find(lines[i].trim())
+            if (m != null) {
+                val name = m.groupValues[1]
+                val params = m.groupValues[2].split(",").mapNotNull { rawP ->
+                    val p = rawP.trim()
+                    if (p.isEmpty()) null
+                    else if (isRust) p.substringBefore(':').trim()
+                    else p.split(Regex("\\s+")).lastOrNull()?.trim()
+                }
+                var depth = lines[i].count { it == '{' } - lines[i].count { it == '}' }
+                val body = mutableListOf<String>()
+                i++
+                while (i < lines.size && depth > 0) {
+                    val l = lines[i]
+                    depth += l.count { it == '{' } - l.count { it == '}' }
+                    if (depth > 0) body += l.trim()
+                    i++
+                }
+                out[name] = ScriptFunction(name, params, body)
+                continue
+            }
+            i++
+        }
+        return out
+    }
+
+    private fun evalBraceExprNumeric(
+        expr: String,
+        vars: Map<String, Double>,
+        funcs: Map<String, ScriptFunction>,
+        depth: Int = 0
+    ): Double? {
+        val t = expr.trim()
+        val call = Regex("""^(?:[A-Za-z_][A-Za-z0-9_]*::)?([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$""").matchEntire(t)
+        if (call != null && depth < 12) {
+            val fn = funcs[call.groupValues[1]]
+            if (fn != null) {
+                val argExprs = splitTopLevelArgs(call.groupValues[2]).filter { it.isNotBlank() }
+                val fnVars = mutableMapOf<String, Double>()
+                fn.params.forEachIndexed { idx, p ->
+                    if (idx < argExprs.size) {
+                        evalBraceExprNumeric(argExprs[idx], vars, funcs, depth + 1)?.let { fnVars[p] = it }
+                    }
+                }
+                for (b in fn.bodyLines) {
+                    val decl = Regex("""^(?:int|float|double|long|let\s+(?:mut\s+)?)([A-Za-z_][A-Za-z0-9_]*)(?::\s*[^=]+)?\s*=\s*([^;]+);""").find(b)
+                    if (decl != null) {
+                        evalBraceExprNumeric(decl.groupValues[2], fnVars, funcs, depth + 1)?.let { fnVars[decl.groupValues[1]] = it }
+                        continue
+                    }
+                    if (b.startsWith("return ")) {
+                        return evalBraceExprNumeric(b.removePrefix("return ").removeSuffix(";"), fnVars, funcs, depth + 1)
+                    }
+                    if (!b.contains(";") && !b.startsWith("//")) {
+                        // Rust implicit tail expression return
+                        evalBraceExprNumeric(b, fnVars, funcs, depth + 1)?.let { return it }
+                    }
+                }
+            }
+        }
+        return evalNumeric(t, vars)
     }
 
     private fun runCustomData(file: IdeFile): ExecutionResult {
@@ -1005,6 +1291,14 @@ class VesperRuntimeEngine(private val context: Context) {
 
     private fun evalSimpleExpr(expr: String, env: Map<String, Any>): Any {
         val trimmed = expr.trim()
+        if ((trimmed.startsWith("f\"") && trimmed.endsWith("\"")) ||
+            (trimmed.startsWith("f'") && trimmed.endsWith("'"))
+        ) {
+            val body = trimmed.drop(2).dropLast(1)
+            return Regex("""\{([^}]+)\}""").replace(body) { m ->
+                evalSimpleExpr(m.groupValues[1], env).toString()
+            }
+        }
         if ((trimmed.startsWith("\"") && trimmed.endsWith("\"")) ||
             (trimmed.startsWith("'") && trimmed.endsWith("'"))
         ) {
@@ -1014,24 +1308,43 @@ class VesperRuntimeEngine(private val context: Context) {
         val lenMatch = Regex("""^len\(([A-Za-z_][A-Za-z0-9_]*)\)$""").matchEntire(trimmed)
         if (lenMatch != null) return 3
 
-        val num = evalNumeric(trimmed, env.mapValues { (it.value as? Number)?.toDouble() ?: 0.0 })
+        val numericVars = env.mapNotNull { (k, v) ->
+            val d = (v as? Number)?.toDouble() ?: v.toString().toDoubleOrNull()
+            if (d != null) k to d else null
+        }.toMap()
+        val num = evalNumeric(trimmed, numericVars)
         if (num != null) return formatNum(num)
         return trimmed
     }
 
-    private fun evaluateAssertion(expr: String, vars: Map<String, Double>): Boolean {
+    private fun evaluateAssertion(
+        expr: String,
+        vars: Map<String, Any>,
+        localFuncs: Map<String, ScriptFunction>,
+        moduleFuncs: Map<String, Map<String, ScriptFunction>>,
+        stdout: MutableList<String>
+    ): Boolean {
         val ops = listOf("==", "!=", ">=", "<=", ">", "<")
         for (op in ops) {
             if (expr.contains(op)) {
-                val left = evalNumeric(expr.substringBefore(op).trim(), vars) ?: return true
-                val right = evalNumeric(expr.substringAfter(op).trim(), vars) ?: return true
+                val leftVal = evalPythonExpr(expr.substringBefore(op).trim(), vars, localFuncs, moduleFuncs, stdout)
+                val rightVal = evalPythonExpr(expr.substringAfter(op).trim(), vars, localFuncs, moduleFuncs, stdout)
+                val leftNum = (leftVal as? Number)?.toDouble() ?: leftVal.toString().toDoubleOrNull()
+                val rightNum = (rightVal as? Number)?.toDouble() ?: rightVal.toString().toDoubleOrNull()
+                if (leftNum != null && rightNum != null) {
+                    return when (op) {
+                        "==" -> abs(leftNum - rightNum) < 1e-6
+                        "!=" -> abs(leftNum - rightNum) >= 1e-6
+                        ">=" -> leftNum >= rightNum
+                        "<=" -> leftNum <= rightNum
+                        ">" -> leftNum > rightNum
+                        "<" -> leftNum < rightNum
+                        else -> true
+                    }
+                }
                 return when (op) {
-                    "==" -> abs(left - right) < 1e-6
-                    "!=" -> abs(left - right) >= 1e-6
-                    ">=" -> left >= right
-                    "<=" -> left <= right
-                    ">" -> left > right
-                    "<" -> left < right
+                    "==" -> leftVal.toString() == rightVal.toString()
+                    "!=" -> leftVal.toString() != rightVal.toString()
                     else -> true
                 }
             }

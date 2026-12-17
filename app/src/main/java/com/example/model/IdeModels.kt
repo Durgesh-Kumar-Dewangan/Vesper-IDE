@@ -5,7 +5,7 @@ import com.example.ui.theme.VesperAmber
 import com.example.ui.theme.VesperBlueBright
 import com.example.ui.theme.VesperCyan
 import com.example.ui.theme.VesperEmerald
-import com.example.ui.theme.VesperTextSecondary
+import com.example.ui.theme.VesperNeutralBadge
 import com.example.ui.theme.VesperViolet
 
 enum class SupportedLanguage(
@@ -24,7 +24,7 @@ enum class SupportedLanguage(
     JAVASCRIPT("JavaScript", "js", listOf("js", "mjs"), "node", VesperEmerald),
     REACT_JSX("React JSX", "jsx", listOf("jsx"), "npm run dev", VesperCyan),
     REACT_TSX("React TSX", "tsx", listOf("tsx"), "npm run dev", VesperBlueBright),
-    CUSTOM("Data / Config", "txt", listOf("json", "csv", "md", "toml", "yaml", "txt"), "inspect", VesperTextSecondary);
+    CUSTOM("Data / Config", "txt", listOf("json", "csv", "md", "toml", "yaml", "txt"), "inspect", VesperNeutralBadge);
 
     companion object {
         fun fromFileName(fileName: String): SupportedLanguage {
@@ -215,6 +215,31 @@ enum class PrimarySection(val label: String) {
     DATASETS("Datasets")
 }
 
+enum class ThemeMode(val label: String) {
+    DARK("Dark"),
+    LIGHT("Light"),
+    AMOLED("AMOLED")
+}
+
+enum class AccentPreset(
+    val label: String,
+    val pillHex: Long,
+    val borderHex: Long,
+    val glowHex: Long
+) {
+    INDIGO("Indigo", 0xFF2D296E, 0xFF4741A6, 0xFF818CF8),
+    COBALT("Cobalt", 0xFF1E3A8A, 0xFF2563EB, 0xFF60A5FA),
+    EMERALD("Emerald", 0xFF14532D, 0xFF16A34A, 0xFF4ADE80),
+    VIOLET("Violet", 0xFF4C1D95, 0xFF7C3AED, 0xFFA78BFA),
+    AMBER("Amber", 0xFF78350F, 0xFFD97706, 0xFFFBBF24)
+}
+
+enum class ViewportMode(val label: String) {
+    AUTO("Auto"),
+    PHONE("Phone"),
+    DESKTOP("Desktop")
+}
+
 data class ModularConnector(
     val id: String,
     val title: String,
@@ -227,4 +252,20 @@ data class MultiviewConfig(
     val editorWeight: Float = 0.45f,
     val previewWeight: Float = 0.35f,
     val terminalWeight: Float = 0.20f
+)
+
+data class IdeSettings(
+    val editorFontSizeSp: Int = 12,
+    val tabWidthSpaces: Int = 4,
+    val showLineNumbers: Boolean = true,
+    val wordWrapEnabled: Boolean = false,
+    val showQuickKeysBar: Boolean = true,
+    val autoOpenPreviewOnRun: Boolean = true,
+    val autoFormatOnRun: Boolean = false,
+    val showWebConsoleOverlay: Boolean = true,
+    val compactUiDensity: Boolean = true,
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val accentPreset: AccentPreset = AccentPreset.INDIGO,
+    val viewportMode: ViewportMode = ViewportMode.AUTO,
+    val floatingTabEnabled: Boolean = false
 )

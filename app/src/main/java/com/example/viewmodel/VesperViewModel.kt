@@ -11,6 +11,7 @@ import com.example.model.IdeDataset
 import com.example.model.IdeFile
 import com.example.model.IdePackage
 import com.example.model.IdeProject
+import com.example.model.IdeSettings
 import com.example.model.LayoutMode
 import com.example.model.ModularConnector
 import com.example.model.MultiviewConfig
@@ -60,10 +61,18 @@ data class VesperUiState(
     val isRunning: Boolean = false,
     val statusBanner: String? = null,
     val showProjectDrawer: Boolean = false,
+    val showCodexMenu: Boolean = false,
+    val showFolderExplorer: Boolean = false,
     val showConnectorsModal: Boolean = false,
+    val showAboutDialog: Boolean = false,
     val showNewFileDialog: Boolean = false,
     val showNewProjectDialog: Boolean = false,
     val showApkExportDialog: Boolean = false,
+    val packageShowInstalledOnly: Boolean = false,
+    val importShowProjectsTab: Boolean = false,
+    val datasetShowMountedOnly: Boolean = false,
+    val workspaceRootPath: String = "",
+    val settings: IdeSettings = IdeSettings(),
     val connectors: List<ModularConnector> = listOf(
         ModularConnector("conn_diag", "Auto-Diagnostics", "Live syntax checks & 1-tap quick-fixes", true, "Active"),
         ModularConnector("conn_dataset", "Dataset Bridge", "Expose attached CSV/JSON/images to runtimes", true, "Mounted"),
@@ -107,6 +116,9 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                     packages = catalog,
                     datasets = persisted.datasets,
                     checkpoints = persisted.checkpoints,
+                    settings = persisted.settings,
+                    multiviewConfig = persisted.multiviewConfig,
+                    workspaceRootPath = repository.getProjectsRootPath(),
                     diagnostics = initialFile?.let { runtime.analyzeDiagnostics(it) } ?: emptyList(),
                     terminalEntries = listOf(
                         TerminalEntry(
@@ -133,7 +145,85 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectPrimarySection(section: PrimarySection) {
-        _uiState.update { it.copy(primarySection = section) }
+        _uiState.update { it.copy(primarySection = section, showCodexMenu = false) }
+    }
+
+    fun setShowCodexMenu(show: Boolean) {
+        _uiState.update { it.copy(showCodexMenu = show) }
+    }
+
+    fun setShowFolderExplorer(show: Boolean) {
+        _uiState.update { it.copy(showFolderExplorer = show) }
+    }
+
+    fun setShowAboutDialog(show: Boolean) {
+        _uiState.update { it.copy(showAboutDialog = show) }
+    }
+
+    fun setPackageShowInstalledOnly(installedOnly: Boolean) {
+        _uiState.update { it.copy(packageShowInstalledOnly = installedOnly) }
+    }
+
+    fun setImportShowProjectsTab(projectsTab: Boolean) {
+        _uiState.update { it.copy(importShowProjectsTab = projectsTab) }
+    }
+
+    fun setDatasetShowMountedOnly(mountedOnly: Boolean) {
+        _uiState.update { it.copy(datasetShowMountedOnly = mountedOnly) }
+    }
+
+    fun updateSettings(transform: (IdeSettings) -> IdeSettings) {
+        _uiState.update { state ->
+            val updated = transform(state.settings)
+            state.copy(settings = updated)
+        }
+        persistCurrentState()
+    }
+
+    fun toggleViewportMode(isCurrentlyWide: Boolean) {
+        _uiState.update { state ->
+            val next = when (state.settings.viewportMode) {
+                com.example.model.ViewportMode.AUTO ->
+                    if (isCurrentlyWide) com.example.model.ViewportMode.PHONE else com.example.model.ViewportMode.DESKTOP
+                com.example.model.ViewportMode.PHONE -> com.example.model.ViewportMode.DESKTOP
+                com.example.model.ViewportMode.DESKTOP -> com.example.model.ViewportMode.PHONE
+            }
+            state.copy(
+                settings = state.settings.copy(viewportMode = next),
+                statusBanner = "View mode: ${next.label}"
+            )
+        }
+        persistCurrentState()
+    }
+
+    fun toggleFloatingTab() {
+        _uiState.update { state ->
+            val next = !state.settings.floatingTabEnabled
+            state.copy(
+                settings = state.settings.copy(floatingTabEnabled = next),
+                statusBanner = if (next) "Floating mini tab active" else "Floating mini tab hidden"
+            )
+        }
+        persistCurrentState()
+    }
+
+    fun cycleNextFile() {
+        val proj = _uiState.value.activeProject ?: return
+        if (proj.files.size <= 1) return
+        val idx = proj.files.indexOfFirst { it.id == proj.activeFileId }.coerceAtLeast(0)
+        val next = proj.files[(idx + 1) % proj.files.size]
+        selectFile(next.id)
+    }
+
+    fun resetSettingsToDefaults() {
+        _uiState.update {
+            it.copy(
+                settings = IdeSettings(),
+                multiviewConfig = MultiviewConfig(),
+                statusBanner = "Settings reset to defaults"
+            )
+        }
+        persistCurrentState()
     }
 
     fun selectProject(projectId: String) {
@@ -209,9 +299,11 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun insertSnippetAtEnd(token: String) {
-        val current = _uiState.value.activeFile?.content ?: return
+        val state = _uiState.value
+        val current = state.activeFile?.content ?: return
+        val indent = " ".repeat(state.settings.tabWidthSpaces)
         val inserted = when (token) {
-            "TAB" -> "$current    "
+            "TAB" -> "$current$indent"
             "FMT" -> formatBasicIndentation(current)
             else -> if (current.endsWith("\n") || current.isEmpty()) "$current$token" else "$current$token"
         }
@@ -358,13 +450,21 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
     fun runActiveFile(autoOpenPreview: Boolean = true) {
         val state = _uiState.value
         val project = state.activeProject ?: return
-        val file = state.activeFile ?: return
+        val initialFile = state.activeFile ?: return
+        val file = if (state.settings.autoFormatOnRun) {
+            val formatted = formatBasicIndentation(initialFile.content)
+            if (formatted != initialFile.content) {
+                updateActiveFileContent(formatted, pushUndo = true)
+                initialFile.copy(content = formatted)
+            } else initialFile
+        } else initialFile
 
+        val shouldOpenPreview = autoOpenPreview && state.settings.autoOpenPreviewOnRun
         _uiState.update {
             it.copy(
                 isRunning = true,
-                // Requirement 5: Default-on Output/Preview when running a program!
-                isPreviewEnabled = if (autoOpenPreview) true else it.isPreviewEnabled
+                // Output/Preview opens by default on run unless user turned off Auto-Open Output in Settings
+                isPreviewEnabled = if (shouldOpenPreview) true else it.isPreviewEnabled
             )
         }
 
@@ -454,6 +554,26 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
                 multiviewConfig = MultiviewConfig(editor, preview, terminal)
             )
         }
+        persistCurrentState()
+    }
+
+    fun adjustEditorSplitRatio(deltaFraction: Float) {
+        _uiState.update { state ->
+            val cur = state.multiviewConfig
+            val newEditor = (cur.editorWeight + deltaFraction).coerceIn(0.24f, 0.76f)
+            val diff = newEditor - cur.editorWeight
+            val newPreview = (cur.previewWeight - diff).coerceIn(0.18f, 0.72f)
+            state.copy(
+                multiviewConfig = cur.copy(
+                    editorWeight = newEditor,
+                    previewWeight = newPreview
+                )
+            )
+        }
+    }
+
+    fun commitWorkspaceLayout() {
+        persistCurrentState()
     }
 
     // Terminal CLI Command Processor
@@ -665,7 +785,9 @@ class VesperViewModel(application: Application) : AndroidViewModel(application) 
             installedPackageIds = installedIds,
             customPackages = customPkgs,
             datasets = s.datasets,
-            checkpoints = s.checkpoints
+            checkpoints = s.checkpoints,
+            settings = s.settings,
+            multiviewConfig = s.multiviewConfig
         )
         viewModelScope.launch(Dispatchers.IO) {
             repository.saveState(snapshot)
